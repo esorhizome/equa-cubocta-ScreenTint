@@ -1,5 +1,7 @@
 # ScreenTint (v2)
 
+<img src="logo/cubocta-ScreenTint-512.png" alt="The cubocta-ScreenTint logo: a cuboctahedron with violet square faces and yellow triangle faces" width="128">
+
 A personal full-screen color filter for Windows — deep tints, dimming, and real
 blue-light reduction, in one readable file you own forever. No installer, no
 accounts, no network access at all.
@@ -105,6 +107,11 @@ The *Panel theme* menu in the settings panel:
 | Always light     | light, whatever Windows is set to                          |
 | By time of day   | light during the *day from … to …* hours, dark otherwise   |
 
+Behind the panel (titled **cubocta-ScreenTint**), a large, very dim wireframe
+cuboctahedron turns slowly — about one turn a minute — just a few shades off the
+background. It holds still when Windows' *Show animations* setting is off, and
+it's left out entirely in high contrast.
+
 "By time of day" uses the same day hours as *Auto day/night* (whether or not
 that box is ticked). Changes show live while the panel is open. With a Windows
 high-contrast theme on, the panel always uses your high-contrast colors.
@@ -192,3 +199,7 @@ Everything else: settings.json + tray Reload.
 Copyright © 2026 Sarah Clemencia Gomes (esorhizome). Released under the
 [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)
 license (CC BY 4.0) — use, modify, and share freely, with attribution.
+
+The logo (`logo/`) is drawn from the cuboctahedron's own geometry, inspired by
+[Fropuff's public-domain illustration](https://commons.wikimedia.org/wiki/File:TetraOctaHoneycomb-VertexConfig.svg)
+of the tetrahedral-octahedral honeycomb vertex figure on Wikimedia Commons.
