@@ -1,5 +1,5 @@
 # =====================================================================
-#  ScreenTint.ps1  (v2.2) -  a personal full-screen color filter for Windows
+#  ScreenTint.ps1  (v2.4) -  a personal full-screen color filter for Windows
 #  (c) 2026 Sarah Clemencia Gomes (esorhizome) - CC BY 4.0 (creativecommons.org/licenses/by/4.0)
 # =====================================================================
 #  What this program does, in full:
@@ -23,6 +23,18 @@
 #       dim wireframe cuboctahedron turning slowly behind it - about one
 #       turn a minute. It stays still if Windows' "Show animations" is
 #       off, and is left out in high contrast.
+#    8. NEW in v2.3: heals itself. When Windows announces a charger
+#       plug/unplug, wake, unlock or display change, the veil is repaired
+#       in place, then swapped for fresh windows a few seconds later
+#       (seamlessly), and the blue cut is re-applied; the blue cut is
+#       also checked every 2 s. The veil
+#       ignores "peek" and has no fade animation, so switching tasks
+#       can't wink it out.
+#    9. NEW in v2.4: repairs keep coming for 20 s after a charger plug
+#       (drivers can reset things late), a 2-second upkeep fixes damage
+#       the guard can't see, the panel theme picker is drawn by the app
+#       itself (no more blinking), and an optional diagnostics log
+#       (tray > Diagnostics log) records what happened, for fixing.
 #
 #  What it deliberately does NOT do:
 #    - It never reads your screen. It only draws over it and adjusts
@@ -81,8 +93,13 @@ $GreenFloor = 0.70
 # --- Session state ---------------------------------------------------
 $script:ScriptPath   = $PSCommandPath
 $script:SettingsPath = Join-Path (Split-Path -Parent $PSCommandPath) 'settings.json'
+$script:LogPath      = Join-Path (Split-Path -Parent $PSCommandPath) 'ScreenTint-log.txt'   # only if you turn the log on
 $script:Overlays     = @()
 $script:OrigRamps    = @{}
+$script:WantRamps    = @{}           # the blue-cut curve each display should be showing
+$script:HealAt       = New-Object 'System.Collections.Generic.List[DateTime]'   # pending gentle repairs
+$script:RebuildAt    = [DateTime]::MinValue  # pending fresh rebuild (MinValue = none)
+$script:LastPowerLine = ''           # 'Online' (charger) / 'Offline' (battery)
 $script:PrevIconH    = [IntPtr]::Zero
 $script:UiSync       = $false
 $script:DialogOpen   = $false
@@ -106,6 +123,7 @@ $script:S = @{
     night         = @{ color = '#F5C21B'; intensity = 45; blue = 50 }
     schedule      = @{ enabled = $false; dayFrom = 8; dayTo = 18 }
     autostart     = $false
+    diagnostics   = $false         # tray > Diagnostics log: writes ScreenTint-log.txt beside the script
     panelFontSize = 10.5
     panelTheme    = 'system'       # 'system' | 'dark' | 'light' | 'time' (time = day hours below)
     hotkeys       = @{ toggle = 'Ctrl+Shift+F9'; up = 'Ctrl+Shift+F12'; down = 'Ctrl+Shift+F11' }
@@ -142,6 +160,60 @@ namespace ScreenTint {
     [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hDC);
     [DllImport("gdi32.dll")] public static extern bool GetDeviceGammaRamp(IntPtr hDC, ushort[] ramp);
     [DllImport("gdi32.dll")] public static extern bool SetDeviceGammaRamp(IntPtr hDC, ushort[] ramp);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("wtsapi32.dll")] public static extern bool WTSRegisterSessionNotification(IntPtr hWnd, int flags);
+    [DllImport("wtsapi32.dll")] public static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
+
+    // True when the display's gamma curve still matches what we last set
+    // (within a small tolerance, since drivers round the values). If the
+    // curve can't be read, answers true - better to wait than to fight.
+    public static bool GammaHolds(string device, ushort[] want, int tol) {
+      if (want == null || want.Length != 768) return true;
+      IntPtr dc = CreateDC(null, device, null, IntPtr.Zero);
+      if (dc == IntPtr.Zero) return true;
+      try {
+        var cur = new ushort[768];
+        if (!GetDeviceGammaRamp(dc, cur)) return true;
+        for (int i = 0; i < 768; i++) if (Math.Abs(cur[i] - want[i]) > tol) return false;
+        return true;
+      } finally { DeleteDC(dc); }
+    }
+  }
+
+  // Fresh list of monitors straight from Windows each time it's asked
+  // (the WinForms Screen list can lag behind after display changes).
+  public static class Displays {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct MONITORINFOEX {
+      public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string szDevice;
+    }
+    delegate bool EnumProc(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, EnumProc cb, IntPtr data);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFOEX mi);
+
+    public class Monitor {
+      public string Device;
+      public System.Drawing.Rectangle Bounds;
+    }
+    public static Monitor[] All() {
+      var list = new System.Collections.Generic.List<Monitor>();
+      EnumProc cb = delegate(IntPtr h, IntPtr dc, IntPtr r, IntPtr d) {
+        var mi = new MONITORINFOEX();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+        if (GetMonitorInfo(h, ref mi)) {
+          var m = new Monitor();
+          m.Device = mi.szDevice;
+          m.Bounds = System.Drawing.Rectangle.FromLTRB(mi.rcMonitor.L, mi.rcMonitor.T, mi.rcMonitor.R, mi.rcMonitor.B);
+          if (m.Bounds.Width > 0 && m.Bounds.Height > 0) list.Add(m);
+        }
+        return true;
+      };
+      try { EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero); } catch { }
+      GC.KeepAlive(cb);
+      return list.ToArray();
+    }
   }
   // The guard: answers "can the user actually see this veil right now?"
   // Read-only questions about window order - it never reads pixels.
@@ -161,6 +233,28 @@ namespace ScreenTint {
     public static bool IsCloaked(IntPtr h) {
       try { int v; return DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v != 0; } catch { return false; }
     }
+    [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
+
+    // The see-through level (0-255) Windows is using for the veil, or -1.
+    public static int Alpha(IntPtr h) {
+      uint k, f; byte a;
+      try { return GetLayeredWindowAttributes(h, out k, out a, out f) ? a : -1; } catch { return -1; }
+    }
+    public static System.Drawing.Rectangle Rect(IntPtr h) {
+      RECT r; if (!GetWindowRect(h, out r)) return System.Drawing.Rectangle.Empty;
+      return System.Drawing.Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+    }
+    // One line about a veil window's state, for the diagnostics log.
+    // (Only its own state - nothing about any other window.)
+    public static string Describe(IntPtr h) {
+      int ex = GetWindowLong(h, -20), cl = 0;
+      try { DwmGetWindowAttribute(h, 14, out cl, 4); } catch { }
+      var r = Rect(h);
+      return string.Format("visible={0} cloaked={1} ontop={2} layered={3} clickthrough={4} alpha={5} rect={6},{7} {8}x{9}",
+        IsWindowVisible(h) ? 1 : 0, cl, (ex & 0x8) != 0 ? 1 : 0, (ex & 0x80000) != 0 ? 1 : 0, (ex & 0x20) != 0 ? 1 : 0,
+        Alpha(h), r.X, r.Y, r.Width, r.Height);
+    }
+
     // 0 = fine
     // 1 = another app's window sits on top of it (or it lost always-on-top) -> raise it
     // 2 = hidden or cloaked -> re-show it
@@ -187,16 +281,41 @@ namespace ScreenTint {
       return 0;
     }
   }
-  // Invisible message window that receives the registered hotkeys.
+  // Invisible message window that receives the registered hotkeys, and
+  // hears Windows announce changes that can knock the tint out:
+  //   charger plugged in or out, waking from sleep, unlocking,
+  //   a display mode change (resolution, refresh rate, monitor added),
+  //   and the desktop compositor restarting.
+  // It only listens to these announcements - it never reads anything.
   public class HotkeyWindow : System.Windows.Forms.NativeWindow, IDisposable {
     public event Action<int> Pressed;
+    public event Action<int, int> SystemChanged;   // (message number, its detail code)
     public HotkeyWindow() { CreateHandle(new System.Windows.Forms.CreateParams()); }
     protected override void WndProc(ref System.Windows.Forms.Message m) {
       if (m.Msg == 0x0312) { var h = Pressed; if (h != null) h((int)m.WParam); }
+      bool sys = false;
+      long wp = m.WParam.ToInt64();
+      if (m.Msg == 0x007E) sys = true;                                   // WM_DISPLAYCHANGE
+      if (m.Msg == 0x031E) sys = true;                                   // WM_DWMCOMPOSITIONCHANGED
+      if (m.Msg == 0x0218 && (wp == 0x0A || wp == 0x07 || wp == 0x12)) sys = true;  // power: AC/battery, resume
+      if (m.Msg == 0x02B1 && (wp == 0x1 || wp == 0x8)) sys = true;       // session: console connect, unlock
       base.WndProc(ref m);
+      if (sys) { var s = SystemChanged; if (s != null) { try { s(m.Msg, (int)wp); } catch { } } }
     }
     public void Dispose() { DestroyHandle(); }
   }
+  // One veil window. Its "never in the way" styles are part of how the
+  // window is built, so WinForms can never quietly drop them later:
+  //   0x20 transparent (clicks pass through) | 0x80 toolwindow (no Alt+Tab)
+  //   0x08000000 never takes focus | 0x00080000 layered (see-through)
+  // ShowWithoutActivation: appearing never pulls focus from your work.
+  public class VeilForm : System.Windows.Forms.Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override System.Windows.Forms.CreateParams CreateParams {
+      get { var cp = base.CreateParams; cp.ExStyle |= 0x20 | 0x80 | 0x08000000 | 0x00080000; return cp; }
+    }
+  }
+
   // Settings window with WS_EX_COMPOSITED: Windows paints the whole panel
   // off-screen in one pass, so the moving background never flickers.
   public class CompositedForm : System.Windows.Forms.Form {
@@ -257,7 +376,30 @@ namespace ScreenTint {
              | System.Windows.Forms.ControlStyles.AllPaintingInWmPaint
              | System.Windows.Forms.ControlStyles.ResizeRedraw, true);
       tick.Interval = 33;   // about 30 frames a second
-      tick.Tick += delegate { if (Visible && show) Invalidate(true); };
+      tick.Tick += delegate { if (Visible && show) RepaintFigure(); };
+    }
+
+    // Each frame repaints only the see-through parts of the panel.
+    // Solid native controls (the theme dropdown, the number boxes, the
+    // buttons) are left out of the repaint: they hide the figure anyway,
+    // and redrawing a dropdown 30 times a second makes it blink.
+    void RepaintFigure() {
+      using (var rg = new System.Drawing.Region(ClientRectangle)) {
+        ExcludeSolid(this, rg);
+        Invalidate(rg, true);
+      }
+    }
+    void ExcludeSolid(System.Windows.Forms.Control parent, System.Drawing.Region rg) {
+      foreach (System.Windows.Forms.Control c in parent.Controls) {
+        if (!c.Visible) continue;
+        if (c is System.Windows.Forms.ComboBox || c is System.Windows.Forms.UpDownBase ||
+            (c is System.Windows.Forms.Button) ||
+            c is System.Windows.Forms.TextBoxBase) {
+          rg.Exclude(RectangleToClient(parent.RectangleToScreen(c.Bounds)));
+        } else if (c.HasChildren) {
+          ExcludeSolid(c, rg);
+        }
+      }
     }
 
     // Windows' "Show animations" switch (Settings > Accessibility > Visual
@@ -313,6 +455,147 @@ namespace ScreenTint {
       g.SmoothingMode = old;
     }
     static int Clamp(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+  }
+
+  // The "Panel theme" picker, drawn by this app itself. It looks like the
+  // standard dropdown it replaces, but the standard one is a Windows
+  // control that paints on its own schedule and blinked under the
+  // panel's smooth (double-buffered) drawing. This one is painted in the
+  // same pass as everything else, so it can't blink.
+  // Click, Space, Enter, Alt+Down or F4 opens the list; Up/Down change
+  // the choice directly; Esc closes the list.
+  public class ThemePicker : System.Windows.Forms.Control {
+    public readonly System.Collections.Generic.List<string> Items = new System.Collections.Generic.List<string>();
+    int sel = -1;
+    bool dropped;
+    DateTime closedAt = DateTime.MinValue;
+    public System.Drawing.Color BoxBack    = System.Drawing.SystemColors.Window;
+    public System.Drawing.Color BoxBorder  = System.Drawing.SystemColors.ControlDark;
+    public System.Drawing.Color ButtonBack = System.Drawing.SystemColors.Control;
+    public System.Drawing.Color ArrowColor = System.Drawing.SystemColors.ControlText;
+    public event EventHandler SelectedIndexChanged;
+
+    public ThemePicker() {
+      SetStyle(System.Windows.Forms.ControlStyles.UserPaint
+             | System.Windows.Forms.ControlStyles.AllPaintingInWmPaint
+             | System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer
+             | System.Windows.Forms.ControlStyles.ResizeRedraw
+             | System.Windows.Forms.ControlStyles.Selectable, true);
+      TabStop = true;
+      AccessibleRole = System.Windows.Forms.AccessibleRole.ComboBox;
+    }
+
+    public string Current { get { return (sel >= 0 && sel < Items.Count) ? Items[sel] : ""; } }
+    public int SelectedIndex {
+      get { return sel; }
+      set {
+        int v = Math.Max(-1, Math.Min(Items.Count - 1, value));
+        if (v == sel) return;
+        sel = v; Invalidate();
+        AccessibilityNotifyClients(System.Windows.Forms.AccessibleEvents.ValueChange, -1);
+        var h = SelectedIndexChanged; if (h != null) h(this, EventArgs.Empty);
+      }
+    }
+
+    protected override System.Drawing.Size DefaultSize { get { return new System.Drawing.Size(140, 26); } }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Height = Font.Height + 8; }
+    protected override void OnCreateControl() { base.OnCreateControl(); Height = Font.Height + 8; }
+    int ArrowW { get { return Math.Max(16, Font.Height); } }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) {
+      var g = e.Graphics;
+      int w = Width, h = Height, aw = ArrowW;
+      using (var b = new System.Drawing.SolidBrush(BoxBack)) g.FillRectangle(b, 0, 0, w, h);
+      using (var b = new System.Drawing.SolidBrush(ButtonBack)) g.FillRectangle(b, w - aw, 0, aw, h);
+      var tr = new System.Drawing.Rectangle(3, 3, w - aw - 5, h - 6);
+      bool hi = Focused && !dropped;
+      if (hi) g.FillRectangle(System.Drawing.SystemBrushes.Highlight, tr);
+      System.Windows.Forms.TextRenderer.DrawText(g, Current, Font,
+        new System.Drawing.Rectangle(tr.X + 2, tr.Y, tr.Width - 2, tr.Height),
+        hi ? System.Drawing.SystemColors.HighlightText : ForeColor,
+        System.Windows.Forms.TextFormatFlags.VerticalCenter | System.Windows.Forms.TextFormatFlags.Left |
+        System.Windows.Forms.TextFormatFlags.EndEllipsis | System.Windows.Forms.TextFormatFlags.NoPrefix);
+      int cx = w - aw / 2 - 1, cy = h / 2, s = Math.Max(3, Font.Height / 6);
+      var tri = new[] { new System.Drawing.Point(cx - s, cy - s / 2), new System.Drawing.Point(cx + s + 1, cy - s / 2),
+                        new System.Drawing.Point(cx, cy + s / 2 + 1) };
+      using (var b = new System.Drawing.SolidBrush(ArrowColor)) g.FillPolygon(b, tri);
+      using (var p = new System.Drawing.Pen(BoxBorder)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
+    }
+
+    protected override bool IsInputKey(System.Windows.Forms.Keys k) {
+      switch (k & System.Windows.Forms.Keys.KeyCode) {
+        case System.Windows.Forms.Keys.Up: case System.Windows.Forms.Keys.Down:
+        case System.Windows.Forms.Keys.Left: case System.Windows.Forms.Keys.Right: return true;
+      }
+      return base.IsInputKey(k);
+    }
+    protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e) {
+      var k = e.KeyCode;
+      if ((k == System.Windows.Forms.Keys.Down && e.Alt) || k == System.Windows.Forms.Keys.F4 ||
+          k == System.Windows.Forms.Keys.Space || k == System.Windows.Forms.Keys.Enter) { OpenList(); e.Handled = true; return; }
+      if (k == System.Windows.Forms.Keys.Down || k == System.Windows.Forms.Keys.Right) { SelectedIndex = Math.Min(Items.Count - 1, sel + 1); e.Handled = true; return; }
+      if (k == System.Windows.Forms.Keys.Up || k == System.Windows.Forms.Keys.Left) { SelectedIndex = Math.Max(0, sel - 1); e.Handled = true; return; }
+      base.OnKeyDown(e);
+    }
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e) {
+      base.OnMouseDown(e);
+      if (e.Button != System.Windows.Forms.MouseButtons.Left) return;
+      Focus();
+      // A click on the picker while its list is open closes the list
+      // (Windows does that first); don't re-open it straight away.
+      if ((DateTime.UtcNow - closedAt).TotalMilliseconds < 250) return;
+      OpenList();
+    }
+    protected override void OnGotFocus(EventArgs e)  { base.OnGotFocus(e);  Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+    void OpenList() {
+      if (dropped || Items.Count == 0) return;
+      var lb = new System.Windows.Forms.ListBox();
+      lb.Font = Font;
+      lb.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
+      lb.BackColor = BoxBack; lb.ForeColor = ForeColor;
+      lb.IntegralHeight = false;
+      foreach (var s in Items) lb.Items.Add(s);
+      lb.SelectedIndex = sel;
+      lb.Size = new System.Drawing.Size(Width, lb.ItemHeight * Items.Count + 4);
+      var host = new System.Windows.Forms.ToolStripControlHost(lb);
+      host.Margin = System.Windows.Forms.Padding.Empty; host.Padding = System.Windows.Forms.Padding.Empty;
+      host.AutoSize = false; host.Size = lb.Size;
+      var dd = new System.Windows.Forms.ToolStripDropDown();
+      dd.Padding = System.Windows.Forms.Padding.Empty; dd.Margin = System.Windows.Forms.Padding.Empty;
+      dd.DropShadowEnabled = false; dd.AutoSize = false; dd.Size = lb.Size;
+      dd.Items.Add(host);
+      lb.MouseMove += delegate(object o, System.Windows.Forms.MouseEventArgs me) {
+        int i = lb.IndexFromPoint(me.Location);
+        if (i >= 0 && i != lb.SelectedIndex) lb.SelectedIndex = i;   // highlight follows the mouse
+      };
+      lb.MouseClick += delegate(object o, System.Windows.Forms.MouseEventArgs me) {
+        int i = lb.IndexFromPoint(me.Location);
+        dd.Close();
+        if (i >= 0) SelectedIndex = i;
+      };
+      lb.KeyDown += delegate(object o, System.Windows.Forms.KeyEventArgs ke) {
+        if (ke.KeyCode == System.Windows.Forms.Keys.Enter) {
+          int i = lb.SelectedIndex; dd.Close(); if (i >= 0) SelectedIndex = i; ke.Handled = true;
+        } else if (ke.KeyCode == System.Windows.Forms.Keys.Escape) { dd.Close(); ke.Handled = true; }
+      };
+      dd.Closed += delegate(object o, System.Windows.Forms.ToolStripDropDownClosedEventArgs ce) {
+        dropped = false; closedAt = DateTime.UtcNow; Invalidate();
+        BeginInvoke((System.Windows.Forms.MethodInvoker)delegate { dd.Dispose(); });
+      };
+      dropped = true; Invalidate();
+      dd.Show(this, new System.Drawing.Point(0, Height));
+      lb.Focus();
+    }
+
+    protected override System.Windows.Forms.AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+    class Acc : System.Windows.Forms.Control.ControlAccessibleObject {
+      readonly ThemePicker p;
+      public Acc(ThemePicker o) : base(o) { p = o; }
+      public override string Value { get { return p.Current; } set { } }
+      public override System.Windows.Forms.AccessibleRole Role { get { return System.Windows.Forms.AccessibleRole.ComboBox; } }
+    }
   }
 
   // A plain slider that, unlike the standard one, can let the background
@@ -474,6 +757,7 @@ function Load-Settings {
             if ($null -ne $j.schedule.dayTo)   { try { $v = [int]$j.schedule.dayTo;   if ($v -ge 0 -and $v -le 24) { $script:S.schedule.dayTo   = $v } } catch {} }
         }
         if ($j.autostart -is [bool]) { $script:S.autostart = $j.autostart }
+        if ($j.diagnostics -is [bool]) { $script:S.diagnostics = $j.diagnostics }
         try { $f = [double]$j.panelFontSize; if ($f -ge 7 -and $f -le 24) { $script:S.panelFontSize = $f } } catch {}
         if ($j.panelTheme -in @('system','dark','light','time')) { $script:S.panelTheme = "$($j.panelTheme)" }
         if ($j.hotkeys) {
@@ -548,7 +832,7 @@ function Register-Hotkeys {
 
 # --- Gamma (true blue-light reduction) -------------------------------
 function Get-DisplayNames {
-    [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.DeviceName }
+    [ScreenTint.Displays]::All() | ForEach-Object { $_.Device }
 }
 
 function New-ScaledRamp($orig, [double]$rM, [double]$gM, [double]$bM) {
@@ -591,17 +875,38 @@ function Apply-Gamma([int]$blue) {
         try {
             $orig = $null
             if ($script:OrigRamps.ContainsKey($d)) { $orig = $script:OrigRamps[$d] }
-            $ok = [ScreenTint.Native]::SetDeviceGammaRamp($dc, (New-ScaledRamp $orig 1.0 $gM $bM))
+            $ramp = New-ScaledRamp $orig 1.0 $gM $bM
+            $ok = [ScreenTint.Native]::SetDeviceGammaRamp($dc, $ramp)
             if (-not $ok -and $orig) {
                 # A calibrated curve scaled down may leave Windows' accepted
                 # range; fall back to scaling the plain identity curve.
-                $null = [ScreenTint.Native]::SetDeviceGammaRamp($dc, (New-ScaledRamp $null 1.0 $gM $bM))
+                $ramp = New-ScaledRamp $null 1.0 $gM $bM
+                $ok = [ScreenTint.Native]::SetDeviceGammaRamp($dc, $ramp)
             }
+            # Remember what this display should show, so Check-Gamma can
+            # notice if something (a driver, a power change) resets it.
+            if ($ok) { $script:WantRamps[$d] = $ramp }
+            else { $script:WantRamps.Remove($d); Write-Log "blue cut: Windows refused the color curve on $d" }
         } finally { $null = [ScreenTint.Native]::DeleteDC($dc) }
     }
 }
 
+function Check-Gamma {
+    # Cheap look (every 2 s): is the blue cut still in place on every
+    # display? Plugging in a charger or a display mode change can make
+    # the graphics driver quietly reset it. Re-applies only if needed.
+    foreach ($d in @($script:WantRamps.Keys)) {
+        if (-not [ScreenTint.Native]::GammaHolds($d, $script:WantRamps[$d], 1024)) {
+            Write-Log "blue cut: something reset the color curve on $d - re-applying"
+            $p = $script:S[(Get-ActiveProfileName)]
+            Apply-Gamma ([int]$p.blue)
+            return
+        }
+    }
+}
+
 function Restore-Ramps {
+    $script:WantRamps = @{}   # nothing to keep enforcing
     foreach ($d in Get-DisplayNames) {
         $dc = [ScreenTint.Native]::CreateDC($null, $d, $null, [IntPtr]::Zero)
         if ($dc -eq [IntPtr]::Zero) { continue }
@@ -627,46 +932,212 @@ function Reset-Gamma {
 }
 
 # --- The overlay windows (the tint veil) -----------------------------
-function New-Overlay($bounds) {
-    $f = New-Object System.Windows.Forms.Form
+function Get-VeilLook {
+    # The color and see-through level the veil should have right now.
+    $p = $script:S[(Get-ActiveProfileName)]
+    @{ color = (ColorFromHex $p.color); opacity = (Clamp-Intensity ([int]$p.intensity)) / 100.0 }
+}
+
+function New-Overlay($bounds, [bool]$show = $true) {
+    # VeilForm (defined above) is already click-through, focus-free and
+    # hidden from Alt+Tab by construction.
+    $look = Get-VeilLook
+    $f = New-Object ScreenTint.VeilForm
     $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
     $f.StartPosition   = [System.Windows.Forms.FormStartPosition]::Manual
     $f.ShowInTaskbar   = $false
     $f.Text            = 'ScreenTint overlay'
-    $f.BackColor       = [System.Drawing.Color]::Black
-    $f.Opacity         = 0.01
+    $f.BackColor       = $look.color     # born in the right color, so a
+    $f.Opacity         = $look.opacity   # rebuild never flashes black
     $f.TopMost         = $true
     $f.Bounds          = $bounds
-    $null = $f.Handle   # create the window handle so we can adjust its style
-
-    # Make it click-through and invisible to Alt+Tab:
-    #   0x00080000 layered | 0x20 transparent (clicks pass through)
-    #   0x80 toolwindow (no Alt+Tab entry) | 0x08000000 never steals focus
-    $ex = [ScreenTint.Native]::GetWindowLong($f.Handle, -20)
-    $null = [ScreenTint.Native]::SetWindowLong($f.Handle, -20, ($ex -bor 0x00080000 -bor 0x20 -bor 0x80 -bor 0x08000000))
+    $f.Tag             = $bounds         # where it belongs (the upkeep checks this)
+    $null = $f.Handle   # create the window now so we can set the extras below
 
     # Exclude the veil from screenshots & screen sharing (Win10 2004+),
     # so captures of your screen come out clean and untinted.
     $null = [ScreenTint.Native]::SetWindowDisplayAffinity($f.Handle, 0x11)
 
-    $f.Show()
+    # Two compositor settings (DWM) that keep the veil steady while you
+    # switch between tasks:
+    #   3  = no fade-in/fade-out animation, so a repair is instant
+    #   12 = stay put during "peek" (hovering taskbar thumbnails or the
+    #        Show-desktop corner, holding Alt+Tab), which otherwise
+    #        fades every other window - the veil included - away
+    $one = 1
+    try { $null = [ScreenTint.Native]::DwmSetWindowAttribute($f.Handle, 3,  [ref]$one, 4) } catch {}
+    try { $null = [ScreenTint.Native]::DwmSetWindowAttribute($f.Handle, 12, [ref]$one, 4) } catch {}
+
+    Set-VeilAlpha $f
+    if ($show -and $script:S.enabled) { $f.Show() }
     $f.Bounds = $bounds   # re-assert exact bounds after Show
     return $f
 }
 
-function Get-LayoutSignature {
-    ([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.Bounds.ToString() }) -join '|'
+function Get-VeilAlphaWanted($f) {
+    [int][Math]::Max(0, [Math]::Min(255, [int]($f.Opacity * 255)))
 }
 
-function Rebuild-Overlays {
-    Save-OriginalRamps   # capture curves for any newly-arrived display
-    foreach ($o in $script:Overlays) { try { $o.Close(); $o.Dispose() } catch {} }
-    $script:Overlays = @()
-    foreach ($scr in [System.Windows.Forms.Screen]::AllScreens) {
-        $script:Overlays += New-Overlay $scr.Bounds
+function Set-VeilAlpha($f) {
+    # Re-states the see-through level directly to Windows (LWA_ALPHA).
+    $null = [ScreenTint.Native]::SetLayeredWindowAttributes($f.Handle, 0, [byte](Get-VeilAlphaWanted $f), 2)
+}
+
+function Get-LayoutSignature {
+    ([ScreenTint.Displays]::All() | ForEach-Object { $_.Device + '=' + $_.Bounds.ToString() }) -join '|'
+}
+
+function Rebuild-Overlays([string]$why = 'layout') {
+    # Fresh veil windows. The new ones are built hidden and already in
+    # the right color; then the old ones are hidden and the new ones
+    # shown back to back, so there's no untinted gap and no moment of
+    # double tint. If anything fails part-way, the old veil is put back.
+    $mons = @([ScreenTint.Displays]::All())
+    if ($mons.Count -eq 0) {
+        # Windows is mid-change and reports no displays: keep the current
+        # veil and try again shortly.
+        Write-Log "rebuild ($why) postponed: Windows reports no displays"
+        if ($script:RebuildAt -eq [DateTime]::MinValue) { $script:RebuildAt = [DateTime]::UtcNow.AddSeconds(2) }
+        return
     }
+    Write-Log ("rebuild ($why): " + (($mons | ForEach-Object { $_.Device + ' ' + $_.Bounds.Width + 'x' + $_.Bounds.Height + ' at ' + $_.Bounds.X + ',' + $_.Bounds.Y }) -join '; '))
+    try { Save-OriginalRamps } catch {}   # capture curves for any newly-arrived display
+    $old = $script:Overlays
+    $new = @()
+    try {
+        foreach ($m in $mons) { $new += New-Overlay $m.Bounds $false }
+        foreach ($o in $old) { try { $o.Visible = $false } catch {} }
+        if ($script:S.enabled) { foreach ($o in $new) { $o.Show() } }
+    } catch {
+        Write-Log ("rebuild ($why) failed, keeping the old veil: " + $_.Exception.Message)
+        foreach ($o in $new) { try { $o.Close(); $o.Dispose() } catch {} }
+        if ($script:S.enabled) { foreach ($o in $old) { try { $o.Visible = $true } catch {} } }
+        if ($script:RebuildAt -eq [DateTime]::MinValue) { $script:RebuildAt = [DateTime]::UtcNow.AddSeconds(2) }
+        return
+    }
+    $script:Overlays = $new
     $script:LastLayout = Get-LayoutSignature
-    Apply-Tint
+    try {
+        Apply-Tint
+        Raise-Veil       # keep the settings panel above its veil
+    } finally {
+        foreach ($o in $old) { try { $o.Close(); $o.Dispose() } catch {} }
+    }
+}
+
+# --- Self-healing after system changes -------------------------------
+# Plugging in the charger, waking, unlocking or a display mode change can
+# make Windows or the graphics driver drop the veil or reset the blue
+# cut - sometimes many seconds AFTER announcing the change. So each
+# announcement books five repairs: after 0.4, 2, 5, 10 and 20 seconds.
+function Request-Heal {
+    $now = [DateTime]::UtcNow
+    $script:HealAt.Clear()      # a new announcement restarts the series
+    foreach ($sec in @(0.4, 2, 5, 10, 20)) { $script:HealAt.Add($now.AddSeconds($sec)) }
+}
+
+function Get-SystemEventName([int]$msg, [int]$code) {
+    switch ($msg) {
+        0x007E { 'display mode changed' }
+        0x031E { 'compositor restarted' }
+        0x0218 { switch ($code) { 0x0A { 'power status changed' } 0x07 { 'resumed from sleep' } 0x12 { 'resumed (automatic)' } default { "power event $code" } } }
+        0x02B1 { switch ($code) { 0x1 { 'console connected' } 0x8 { 'unlocked' } default { "session event $code" } } }
+        default { "message $msg/$code" }
+    }
+}
+
+function On-SystemChanged([int]$msg, [int]$code) {
+    $name = Get-SystemEventName $msg $code
+    if ($msg -eq 0x0218 -and $code -eq 0x0A) {
+        # "Power status changed" also arrives for small battery-level
+        # steps; only a real charger plug/unplug needs a repair.
+        $line = "$([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus)"
+        if ($line -eq $script:LastPowerLine) { Write-Log "event: $name (battery level only, ignored)"; return }
+        Write-Log "event: $name - charger $($script:LastPowerLine) -> $line"
+        $script:LastPowerLine = $line
+    } else {
+        Write-Log "event: $name"
+    }
+    Request-Heal
+    # A display mode change (e.g. the refresh rate switching when the
+    # charger goes in) freezes the whole desktop for a moment and is
+    # announced only once it's over - so repair right now, without
+    # waiting for the timer.
+    if ($msg -eq 0x007E -or $msg -eq 0x0218) {
+        try { Soft-Heal } catch { Write-Log ('immediate repair failed: ' + $_.Exception.Message) }
+    }
+}
+
+function Soft-Heal {
+    # Repair in place: hide and re-show each veil window (exactly what
+    # toggling "Filter on" did by hand - instant now that the fade
+    # animation is off), re-state its see-through level, have it repaint,
+    # put it back on top - and re-apply the blue cut.
+    if (-not $script:S.enabled) { return }
+    Write-Log 'repair: re-showing the veil and re-applying the blue cut'
+    if (-not $script:DialogOpen) {   # leave the color picker uncovered
+        foreach ($o in $script:Overlays) {
+            if ($o -and -not $o.IsDisposed) {
+                Reshow-Form $o
+                $o.Refresh()
+            }
+        }
+        Raise-Veil
+    }
+    $p = $script:S[(Get-ActiveProfileName)]
+    if ((Clamp-Blue ([int]$p.blue)) -gt 0) { Apply-Gamma ([int]$p.blue) }
+    Write-VeilState
+}
+
+function Run-DueHeals {
+    $now = [DateTime]::UtcNow
+    if ($script:HealAt.Count -gt 0) {
+        $due = $false
+        for ($i = $script:HealAt.Count - 1; $i -ge 0; $i--) {
+            if ($script:HealAt[$i] -le $now) { $script:HealAt.RemoveAt($i); $due = $true }
+        }
+        if ($due) { Soft-Heal }
+    }
+    if ($script:RebuildAt -ne [DateTime]::MinValue -and $script:RebuildAt -le $now) {
+        $script:RebuildAt = [DateTime]::MinValue
+        $script:GuardFails = 0
+        $script:LastRebuild = $now
+        Rebuild-Overlays 'retry'
+    }
+}
+
+function Upkeep-Veil {
+    # Every 2 s, a quiet look at each veil window for damage the guard
+    # can't see: lost click-through/see-through styles, a changed
+    # see-through level, or being moved/resized. Each is fixed on the
+    # spot (and noted in the diagnostics log, if it's on).
+    if (-not $script:S.enabled -or $script:DialogOpen) { return }
+    $need = 0x20 -bor 0x80 -bor 0x08000000 -bor 0x00080000
+    $n = 0
+    foreach ($o in $script:Overlays) {
+        $n++
+        if (-not $o -or $o.IsDisposed) { continue }
+        $h = $o.Handle
+        $ex = [ScreenTint.Native]::GetWindowLong($h, -20)
+        if (($ex -band $need) -ne $need) {
+            Write-Log ('upkeep: veil {0} had lost window styles (0x{1:X}) - restored' -f $n, $ex)
+            $null = [ScreenTint.Native]::SetWindowLong($h, -20, ($ex -bor $need))
+            Set-VeilAlpha $o
+        }
+        $want = Get-VeilAlphaWanted $o
+        $have = [ScreenTint.Guard]::Alpha($h)
+        if ($have -ne $want) {
+            Write-Log "upkeep: veil $n see-through level was $have, should be $want - restored"
+            Set-VeilAlpha $o
+        }
+        if ($o.Tag -is [System.Drawing.Rectangle]) {
+            $r = [ScreenTint.Guard]::Rect($h)
+            if ($r -ne $o.Tag) {
+                Write-Log "upkeep: veil $n was at $r, should be at $($o.Tag) - moved back"
+                $o.Bounds = $o.Tag
+            }
+        }
+    }
 }
 
 function Apply-Tint {
@@ -679,6 +1150,7 @@ function Apply-Tint {
             $o.BackColor = $c
             $o.Opacity   = $op
             $o.Visible   = [bool]$script:S.enabled
+            if ($o.Visible) { Set-VeilAlpha $o }
         }
     }
     if ($script:S.enabled -and (Clamp-Blue ([int]$p.blue)) -gt 0) { Apply-Gamma ([int]$p.blue) }
@@ -707,44 +1179,53 @@ function Raise-Veil {
 }
 
 function Reshow-Form($f) {
-    # Exactly what toggling "Filter on" did by hand: hide, show again,
-    # re-apply the see-through level, go on top.
+    # Hide, show again (never taking focus), re-state the see-through
+    # level, go on top (SWP_SHOWWINDOW|NOACTIVATE|NOMOVE|NOSIZE = 0x53).
+    # Both steps land within one screen refresh, and the fade animation
+    # is off, so this doesn't blink.
     $f.Visible = $false
     $f.Visible = $true
-    $a = [byte][Math]::Max(0, [Math]::Min(255, [int]($f.Opacity * 255)))
-    $null = [ScreenTint.Native]::SetLayeredWindowAttributes($f.Handle, 0, $a, 2)   # LWA_ALPHA
+    Set-VeilAlpha $f
+    $null = [ScreenTint.Native]::SetWindowPos($f.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x53)
 }
 
 function Reshow-Veil {
-    # Tray menu "Bring the tint back" - the manual version of the guard.
-    foreach ($o in $script:Overlays) {
-        if ($o -and -not $o.IsDisposed -and $o.Visible) { Reshow-Form $o }
-    }
-    Raise-Veil
+    # Tray menu "Bring the tint back": the strongest repair, done at once -
+    # a fresh veil (swapped in without a gap) and the blue cut re-applied.
+    Write-Log 'tray: Bring the tint back'
+    $script:GuardFails = 0
+    $script:LastRebuild = [DateTime]::UtcNow
+    Rebuild-Overlays 'tray'
+    Write-VeilState
 }
 
 function Guard-Veil {
     $now = [DateTime]::UtcNow
     # A long gap between checks means the PC slept or was locked;
-    # windows can come back from that undrawn, so refresh them once.
-    $woke = ($now - $script:LastGuard).TotalSeconds -gt 5
+    # windows can come back from that undrawn, so book repairs.
+    $gap = ($now - $script:LastGuard).TotalSeconds
+    if ($gap -gt 5) { Write-Log ('guard: {0:N0} s gap (sleep, lock or a busy PC)' -f $gap); Request-Heal }
     $script:LastGuard = $now
     if (-not $script:S.enabled -or $script:DialogOpen) { $script:GuardFails = 0; return }
     $broken = @(); $covered = $false
+    $n = 0
     foreach ($o in $script:Overlays) {
-        if (-not $o -or $o.IsDisposed -or -not $o.Visible) { continue }
-        $code = [ScreenTint.Guard]::Check($o.Handle, $script:Friends)
-        if ($woke -or $code -eq 2) { $broken += $o }
-        elseif ($code -eq 1)       { $covered = $true }
+        $n++
+        if (-not $o -or $o.IsDisposed) { continue }
+        # The filter is on, so every veil window should be showing; a
+        # hidden one counts as broken too.
+        $code = if (-not $o.Visible) { 2 } else { [ScreenTint.Guard]::Check($o.Handle, $script:Friends) }
+        if ($code -eq 2)     { $broken += $o; Write-Log ("guard: veil $n hidden or cloaked - " + [ScreenTint.Guard]::Describe($o.Handle)) }
+        elseif ($code -eq 1) { $covered = $true }
     }
     if ($broken.Count -gt 0) {
         $script:GuardFails++
-        if ($script:GuardFails -ge 3 -and ($now - $script:LastRebuild).TotalSeconds -gt 10) {
-            # Re-showing didn't stick three times running -> fresh windows,
-            # which Windows always draws on the desktop you're looking at.
+        if ($script:GuardFails -ge 2 -and ($now - $script:LastRebuild).TotalSeconds -gt 5) {
+            # Re-showing didn't stick -> fresh windows, which Windows
+            # always draws on the desktop you're looking at.
             $script:GuardFails = 0
             $script:LastRebuild = $now
-            Rebuild-Overlays
+            Rebuild-Overlays 'guard'
         } else {
             foreach ($o in $broken) { Reshow-Form $o }
             Raise-Veil
@@ -753,6 +1234,48 @@ function Guard-Veil {
     }
     $script:GuardFails = 0
     if ($covered) { Raise-Veil }
+}
+
+# --- Diagnostics log (off unless you turn it on) ---------------------
+# Tray > "Diagnostics log". Writes plain-text lines to ScreenTint-log.txt
+# beside this script: what Windows announced, what was repaired, and the
+# veil windows' own state. Nothing about other windows or your screen.
+function Write-Log([string]$msg) {
+    if (-not $script:S.diagnostics) { return }
+    try {
+        if ((Test-Path $script:LogPath) -and (Get-Item $script:LogPath).Length -gt 1MB) {
+            Move-Item -Path $script:LogPath -Destination ($script:LogPath -replace '\.txt$', '.old.txt') -Force
+        }
+        Add-Content -Path $script:LogPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff') + '  ' + $msg) -Encoding UTF8
+    } catch { }
+}
+
+function Write-VeilState {
+    if (-not $script:S.diagnostics) { return }
+    $p = $script:S[(Get-ActiveProfileName)]
+    Write-Log ('state: filter {0}, charger {1}, tint {2}% {3}, blue cut {4}%' -f `
+        $(if ($script:S.enabled) { 'on' } else { 'off' }), $script:LastPowerLine, $p.intensity, $p.color, $p.blue)
+    $n = 0
+    foreach ($o in $script:Overlays) {
+        $n++
+        if (-not $o -or $o.IsDisposed) { Write-Log "  veil ${n}: gone"; continue }
+        Write-Log ("  veil ${n}: " + [ScreenTint.Guard]::Describe($o.Handle))
+    }
+    foreach ($d in @($script:WantRamps.Keys)) {
+        $ok = [ScreenTint.Native]::GammaHolds($d, $script:WantRamps[$d], 1024)
+        Write-Log ("  blue cut on ${d}: " + $(if ($ok) { 'in place' } else { 'NOT in place' }))
+    }
+}
+
+function Toggle-Diagnostics {
+    $script:S.diagnostics = -not $script:S.diagnostics
+    Save-Settings
+    if ($script:MenuDiag) { $script:MenuDiag.Checked = [bool]$script:S.diagnostics }
+    if ($script:S.diagnostics) {
+        Write-Log '---- diagnostics log turned on (ScreenTint v2.4) ----'
+        Write-Log ('displays: ' + (Get-LayoutSignature))
+        Write-VeilState
+    }
 }
 
 # --- Tray icon -------------------------------------------------------
@@ -787,6 +1310,7 @@ function Update-TrayIcon {
 # --- Actions ---------------------------------------------------------
 function Toggle-Filter {
     $script:S.enabled = -not $script:S.enabled
+    Write-Log ('filter turned ' + $(if ($script:S.enabled) { 'on' } else { 'off' }) + ' (hotkey or tray)')
     Save-Settings
     Apply-Tint
 }
@@ -875,6 +1399,17 @@ function Set-ControlTheme($c, [bool]$dark, $P) {
             $c.UseVisualStyleBackColor = $true
         }
         $c.ForeColor = $P.fore
+    } elseif ($c -is [ScreenTint.ThemePicker]) {
+        # Same look the standard dropdown had: dark box with a light
+        # outline and light arrow button in dark mode; plain in light mode.
+        $sc = [System.Drawing.SystemColors]
+        $c.BackColor  = $P.back
+        $c.BoxBack    = $P.input
+        $c.ForeColor  = $P.fore
+        $c.ButtonBack = $sc::Control
+        $c.ArrowColor = $sc::ControlText
+        $c.BoxBorder  = if ($dark) { $sc::Control } else { $P.border }
+        $c.Invalidate()
     } elseif ($c -is [System.Windows.Forms.ComboBox]) {
         $c.FlatStyle = if ($dark) { [System.Windows.Forms.FlatStyle]::Flat } else { [System.Windows.Forms.FlatStyle]::Standard }
         $c.BackColor = $P.input; $c.ForeColor = $P.fore
@@ -1118,8 +1653,8 @@ function Build-SettingsForm {
     # Row: panel theme -------------------------------------------------
     $row = New-Row
     $row.Controls.Add((New-AutoLabel 'Panel theme:'))
-    $script:CmbTheme = New-Object System.Windows.Forms.ComboBox
-    $script:CmbTheme.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $script:CmbTheme = New-Object ScreenTint.ThemePicker   # drawn in-app, so it can't blink
+    $script:CmbTheme.AccessibleName = 'Panel theme'
     $script:CmbTheme.Width = [int]($fs * 13)
     foreach ($t in $ThemeChoices) { $null = $script:CmbTheme.Items.Add($t.label) }
     $tips.SetToolTip($script:CmbTheme, 'Match Windows follows your light/dark app mode; By time of day is light during the day hours above')
@@ -1216,7 +1751,10 @@ function Reload-Everything {
 
 # --- Shutdown --------------------------------------------------------
 function Stop-App {
+    Write-Log 'exit'
     try { foreach ($id in 1..3) { $null = [ScreenTint.Native]::UnregisterHotKey($script:HK.Handle, $id) } } catch {}
+    try { $null = [ScreenTint.Native]::WTSUnRegisterSessionNotification($script:HK.Handle) } catch {}
+    try { $script:Timer.Stop() } catch {}
     try { $script:HK.Dispose() } catch {}
     try { Restore-Ramps } catch {}
     try { $script:Tray.Visible = $false; $script:Tray.Dispose() } catch {}
@@ -1253,6 +1791,9 @@ try {
     $miReload.add_Click({ Reload-Everything })
     $miReset = $menu.Items.Add('Reset display colors')
     $miReset.add_Click({ Reset-Gamma })
+    $script:MenuDiag = $menu.Items.Add('Diagnostics log (ScreenTint-log.txt)')
+    $script:MenuDiag.Checked = [bool]$script:S.diagnostics
+    $script:MenuDiag.add_Click({ Toggle-Diagnostics })
     $null = $menu.Items.Add('-')
     $miExit = $menu.Items.Add('Exit ScreenTint')
     $miExit.add_Click({ Stop-App })
@@ -1267,7 +1808,9 @@ try {
     $script:SF = Build-SettingsForm
 
     # The filter itself
-    Rebuild-Overlays
+    $script:LastPowerLine = "$([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus)"
+    Write-Log '---- ScreenTint v2.4 started ----'
+    Rebuild-Overlays 'start'
 
     # Hotkeys (configurable in settings.json)
     $script:HK = New-Object ScreenTint.HotkeyWindow
@@ -1281,24 +1824,41 @@ try {
         }
     })
 
+    # Self-healing: when Windows announces a charger plug/unplug, wake,
+    # unlock, display mode change or compositor restart, book repairs.
+    # (Unlock news needs this one opt-in; 0 = this session only.)
+    try { $null = [ScreenTint.Native]::WTSRegisterSessionNotification($script:HK.Handle, 0) } catch {}
+    $script:HK.add_SystemChanged([System.Action[int, int]]{
+        param($msg, $code)
+        On-SystemChanged $msg $code
+    })
+
     # Maintenance timer (every 0.5 s): keep the veil visible and on top
-    # (the guard), follow monitor changes, switch day/night on schedule,
-    # follow the panel theme, and every 15 s re-assert gamma in case
-    # Night Light or a game overwrote it.
+    # (the guard), run any booked self-heals, follow monitor changes,
+    # switch day/night on schedule, follow the panel theme, check every
+    # 2 s that the blue cut is still in place, and every 15 s re-apply it
+    # anyway in case Night Light or a game overwrote it unnoticed.
     $script:Timer = New-Object System.Windows.Forms.Timer
     $script:Timer.Interval = 500
     $script:Timer.add_Tick({
         try {
             $script:TickN++
-            if ((Get-LayoutSignature) -ne $script:LastLayout) { Rebuild-Overlays; return }
+            if ((Get-LayoutSignature) -ne $script:LastLayout) { Rebuild-Overlays 'display layout changed'; return }
             if ((Get-ActiveProfileName) -ne $script:LastActive) { Apply-Tint; return }
+            Run-DueHeals
             Guard-Veil
+            if (($script:TickN % 4) -eq 0 -and $script:S.enabled) { Check-Gamma }
+            if (($script:TickN % 4) -eq 2) { Upkeep-Veil }
+            if (($script:TickN % 60) -eq 0) { Write-VeilState }   # every 30 s, only if the log is on
             if (($script:TickN % 4) -eq 0 -and $script:SF -and $script:SF.Visible) { Update-PanelTheme }
             if (($script:TickN % 30) -eq 0 -and $script:S.enabled) {
                 $p = $script:S[(Get-ActiveProfileName)]
                 if ((Clamp-Blue ([int]$p.blue)) -gt 0) { Apply-Gamma ([int]$p.blue) }
             }
-        } catch { }
+        } catch {
+            # Never let one hiccup stop the timer; note it if the log is on.
+            Write-Log ('error (line {0}): {1}' -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message)
+        }
     })
     $script:LastGuard = [DateTime]::UtcNow
     $script:Timer.Start()

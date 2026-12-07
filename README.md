@@ -68,9 +68,9 @@ Windows" entry re-heals itself on the next launch.
   maximum warmth or a bit past it.
 - **Day/Night**: two profiles; the radio buttons choose which one you're editing.
   Tick **Auto day/night** and set daytime hours to switch automatically.
-- **Tray right-click**: on/off, **Reload settings.json**, **Reset display
-  colors** (an escape hatch that pushes every monitor back to a clean baseline),
-  and Exit.
+- **Tray right-click**: on/off, **Bring the tint back**, **Reload
+  settings.json**, **Reset display colors** (an escape hatch that pushes every
+  monitor back to a clean baseline), **Diagnostics log**, and Exit.
 - Settings live in `settings.json` beside the script — plain text.
 
 ## Hotkeys — yours to choose
@@ -125,15 +125,42 @@ checks twice a second:
 
 1. another app's window on top of the veil → the veil re-claims the top (and
    keeps its own settings panel above it, so the panel stays readable);
-2. veil hidden or cloaked → it's re-shown — the automatic version of toggling
-   *Filter on*;
-3. still hidden after three tries → the veil is rebuilt as brand-new windows,
-   which Windows always draws on the desktop you're looking at;
-4. after sleep or lock → the veil is refreshed once.
+2. veil hidden or cloaked → it's quietly re-shown, without blinking;
+3. still hidden on the next check → the veil is rebuilt as brand-new windows,
+   which Windows always draws on the desktop you're looking at. The new veil
+   is built *before* the old one is removed, so there's no untinted gap.
 
-Tray → **Bring the tint back** does step 2 on demand. The blue-light cut is
-immune to all of this (it's not a window), and it's re-applied every 15 seconds
-in case Night Light or a game rewrites the gamma table.
+It also heals itself after system changes. When Windows announces a charger
+plugged in or out, waking from sleep, unlocking, or a display change
+(resolution, refresh rate, a monitor added), the veil is re-shown in place and
+the blue-light cut re-applied — after 0.4, 2, 5, 10 and 20 seconds, because
+graphics drivers can reset things well *after* the announcement. Battery-level
+updates alone are ignored.
+
+Every 2 seconds a quiet upkeep also checks each veil window for damage the
+guard can't see — lost see-through or click-through settings, a changed
+see-through level, or being moved or resized — and fixes it on the spot.
+
+Two smaller guards keep task-switching calm: the veil stays put during
+"peek" (hovering taskbar thumbnails, holding Alt+Tab), and it has no
+fade-in/fade-out animation, so a repair is instant.
+
+Tray → **Bring the tint back** does a full rebuild on demand. The blue-light
+cut isn't a window, so it's checked a different way: every 2 seconds the app
+reads the display's color curve back and re-applies the cut if something
+(a driver, Night Light, a game) reset it — plus a plain re-apply every 15
+seconds as a backstop.
+
+## Diagnostics log
+
+Off by default. Tray → **Diagnostics log** turns it on or off (the setting is
+kept in settings.json). While it's on, `ScreenTint-log.txt` beside the script
+gets one plain-text line per happening: what Windows announced (charger,
+wake, unlock, display change), each repair, anything the guard or upkeep had
+to fix, errors, and every 30 seconds the veil windows' own state (shown,
+cloaked, on top, see-through level, position). It records nothing about other
+windows, your screen, or your keys. Past 1 MB it starts fresh, keeping the
+previous file as `ScreenTint-log.old.txt`. Delete either file any time.
 
 ## For the skeptics: verify it yourself
 
@@ -151,7 +178,8 @@ in case Night Light or a game rewrites the gamma table.
   shortcuts and nothing else.
 - **It writes almost nothing.** `settings.json` beside the script, and — only if
   you tick the box — one autostart value under your own user's Run key, in the
-  clearly-marked `Set-Autostart` function.
+  clearly-marked `Set-Autostart` function. If you turn on tray → **Diagnostics
+  log**, it also writes `ScreenTint-log.txt` beside the script (see below).
 - **It needs no administrator rights** and shows up in Task Manager as an
   ordinary "Windows PowerShell" process.
 
@@ -167,7 +195,7 @@ show the clean, untinted screen.
   protected desktop no normal app can touch. (The blue-light cut *does* usually
   still apply there, since it lives in the display pipeline.)
 - **Exclusive-fullscreen games** can bypass the veil and may reset gamma while
-  running; borderless-windowed mode behaves. Gamma is re-applied within 15 s.
+  running; borderless-windowed mode behaves. Gamma is re-applied within about 2 s.
 - **Night Light**: leave it off — otherwise the two take turns rewriting the
   same gamma table.
     - note from human: WHILE THE ABOVE IS TECHNICALLY TRUE... if you want a dimmer screen, turning the night light on simultaneously can accomplish that.

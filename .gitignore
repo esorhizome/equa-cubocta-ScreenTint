@@ -2,3 +2,7 @@
 # Never commit: it holds each user's own colors, schedule, and the
 # autostart flag (shipping one would enable autostart for new users).
 settings.json
+
+# Optional diagnostics log (tray > Diagnostics log) - personal, never commit.
+ScreenTint-log.txt
+ScreenTint-log.old.txt
